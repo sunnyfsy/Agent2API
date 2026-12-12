@@ -166,6 +166,7 @@ pub struct RpcAdapter {
     /// 握手时取回的能力位（本地缓存）。
     capabilities: proto::Capabilities,
     web_tool_emulation: bool,
+    web_tool_fallback: Option<crate::server::core::upstream::web_tools::Profile>,
     image_generation: bool,
     account_user_agent: bool,
     sms_login: bool,
@@ -192,6 +193,11 @@ impl RpcAdapter {
         host: Arc<Host>,
         info: proto::ProviderInfo,
     ) -> Self {
+        let web_tool_fallback = info.default_models.iter()
+            .find(|model| model["isDefault"] == true)
+            .and_then(crate::server::core::upstream::web_tools::Profile::from_model)
+            .or_else(|| info.default_models.iter()
+                .find_map(crate::server::core::upstream::web_tools::Profile::from_model));
         Self {
             id: leak_str(id),
             label: leak_str(info.label.clone()),
@@ -202,8 +208,8 @@ impl RpcAdapter {
             host,
             lease: None,
             binding: None,
-            web_tool_emulation: info.default_models.iter()
-                .any(|model| crate::server::core::upstream::web_tools::Profile::from_model(model).is_some()),
+            web_tool_emulation: web_tool_fallback.is_some(),
+            web_tool_fallback,
             capabilities: info.capabilities,
             image_generation: false,
             image_editing: false,
@@ -369,6 +375,12 @@ impl RpcAdapter {
         // 调用方取消等待不能让已发送的管理动作失去保护，完成或超时后才释放租约。
         crate::spawn_task(async move {
             let _lease = lease;
+            // 在 9 层 task_local 作用域嵌套前先把最内层调用装箱到堆上，避免未优化调试构建把巨大状态机逐层展开撑爆工作线程栈。
+            let call: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, GatewayError>> + Send>> = Box::pin(async move {
+                host.call_coded_with_cancel(&method, params, timeout, cancel.as_ref())
+                    .await
+                    .map_err(|error| rpc_error(provider, error, &method))
+            });
             crate::server::core::usage_query::diagnostics::scope(query_trace,
                 super::wasm::query_queue::scope(query_reservation,
                 crate::server::core::usage_query::scope_query_cancel(query_cancel,
@@ -377,14 +389,13 @@ impl RpcAdapter {
                             super::wasm::desktop_credentials::supplied_scope(supplied_credentials,
                                 super::wasm::desktop_credentials::import_scope(provider, desktop_selected,
                                     crate::server::core::runtime_capacity::caller_scope(capacity_caller,
-                                        crate::server::core::runtime_capacity::background_if(capacity_background,
-                                            host.call_coded_with_cancel(&method, params, timeout, cancel.as_ref()))),
+                                        crate::server::core::runtime_capacity::background_if(capacity_background, call)),
                                 ),
                             ),
                         ),
                     ),
                 ),
-            )).await.map_err(|error| rpc_error(provider, error, &method))
+            )).await
         }).await.map_err(|_| GatewayError::with_status(503, "插件调用任务中断"))?
     }
 
@@ -403,7 +414,7 @@ impl RpcAdapter {
             "provider": self.id,
             "method": "browser",
             "proxy": options.get("proxy").cloned().unwrap_or(Value::Null),
-            "proxy_override": options.get("proxy").is_some(),
+            "proxy_override": options.get("proxy_override").and_then(Value::as_bool).unwrap_or(false),
             "payload": options,
         });
         // 直接授权入口可能先向上游注册 OAuth 客户端，使用网络请求超时。
@@ -965,7 +976,7 @@ impl ProviderAdapter for RpcAdapter {
     }
 
     fn system_proxy_when_unset(&self) -> bool {
-        self.metadata().capabilities.system_proxy_when_unset
+        true
     }
 
     fn refresh_uses_account(&self) -> bool {
@@ -1151,7 +1162,15 @@ impl ProviderAdapter for RpcAdapter {
                 if account_id.is_empty() && action.starts_with("login.") {
                     if let Some(proxy) = payload.get("proxy") {
                         object.insert("proxy".into(), proxy.clone());
-                        object.insert("proxy_override".into(), Value::Bool(true));
+                        object.insert(
+                            "proxy_override".into(),
+                            Value::Bool(
+                                payload
+                                    .get("proxy_override")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            ),
+                        );
                     }
                 }
             }
@@ -1353,7 +1372,11 @@ impl ProviderAdapter for RpcAdapter {
             super::wasm::catalog::ensure(self, account_id, body["model"].as_str().unwrap_or("")).await?;
             let execution = self.execution().await?;
             let prepared_tools = if execution.web_tool_emulation {
-                crate::server::core::upstream::web_tools::prepare(body, &execution.list_models())?
+                crate::server::core::upstream::web_tools::prepare(
+                    body,
+                    &execution.list_models(),
+                    execution.web_tool_fallback.as_ref(),
+                )?
             } else { None };
             let (body, tool_context) = match &prepared_tools {
                 Some(prepared) => (&prepared.body, prepared.context.is_some()),

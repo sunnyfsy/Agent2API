@@ -3,7 +3,7 @@ import {
   Badge, Button, Dialog, DialogBody, DialogContent, DialogDescription,
   DialogFooter, DialogHeader, DialogTitle, Input, Label, Switch,
 } from '@ui'
-import type { ScriptOperation, ScriptPackage, ScriptPluginsState, ScriptRecommendation, ScriptUpdate } from './plugins'
+import { formatBunRuntimeBadge, type ScriptOperation, type ScriptPackage, type ScriptPluginsState, type ScriptRecommendation, type ScriptUpdate } from './plugins'
 import { ScriptOperationProgress, scriptOperationMatches } from './plugins-script-progress'
 import {
   PluginInstallButton, PluginSettingsButton, PluginStoreItem,
@@ -28,6 +28,7 @@ import {
 type InstallDraft = { name: string; version: string; id?: string }
 type ScriptCardOptions = {
   viewMode: PluginViewMode
+  compactSource?: boolean
   selection?: PluginCardSelection
   selecting?: boolean
   selected?: boolean
@@ -64,6 +65,7 @@ const ScriptInstalledRow = React.memo(function ScriptInstalledRow({
   operation,
   icon,
   viewMode,
+  compactSource,
   locked,
   selection,
   selecting,
@@ -83,6 +85,7 @@ const ScriptInstalledRow = React.memo(function ScriptInstalledRow({
   operation?: ScriptOperation
   icon?: string
   viewMode: PluginViewMode
+  compactSource?: boolean
   locked: boolean
   selection?: PluginCardSelection
   selecting?: boolean
@@ -120,7 +123,8 @@ const ScriptInstalledRow = React.memo(function ScriptInstalledRow({
     downloads={pack.downloads ?? matchedRecommendation?.downloads}
     icon={icon}
     highlightedSource={scriptOfficialBadge(pack)}
-    sourceLabel={scriptSourceLabel(pack, t)}
+    sourceVariant={scriptOfficialBadge(pack) ? 'info' : 'outline'}
+    sourceLabel={scriptSourceLabel(pack, t, compactSource)}
     badges={update ? <Badge variant='warning' shape='tag'>{updateLabel(update, t)}</Badge> : undefined}
     metadata={<ScriptRepository item={pack} onOpenExternal={onOpenExternal} t={t} />}
     status={!pack.enabled ? 'disabled' : pack.running && !pack.error ? 'running' : 'unavailable'}
@@ -153,6 +157,7 @@ const ScriptRecommendedRow = React.memo(function ScriptRecommendedRow({
   operation,
   icon,
   viewMode,
+  compactSource,
   locked,
   selection,
   selecting,
@@ -169,6 +174,7 @@ const ScriptRecommendedRow = React.memo(function ScriptRecommendedRow({
   operation?: ScriptOperation
   icon?: string
   viewMode: PluginViewMode
+  compactSource?: boolean
   locked: boolean
   selection?: PluginCardSelection
   selecting?: boolean
@@ -197,7 +203,8 @@ const ScriptRecommendedRow = React.memo(function ScriptRecommendedRow({
     downloads={item.downloads}
     onDetails={handleDetails}
     highlightedSource={scriptOfficialBadge(item)}
-    sourceLabel={scriptSourceLabel(item, t)}
+    sourceVariant={scriptOfficialBadge(item) ? 'info' : 'outline'}
+    sourceLabel={scriptSourceLabel(item, t, compactSource)}
     icon={icon}
     status='missing'
     providerCount={item.providers.length > 1 ? item.providers.length : undefined}
@@ -233,6 +240,7 @@ export function useScriptPluginsController({
   onBusyChange,
   resolveIcon = path => path,
   onOpenExternal,
+  onConfigureBun,
 }: {
   state: ScriptPluginsState | null | undefined
   request: (path: string, body: Record<string, unknown>) => Promise<unknown>
@@ -243,6 +251,7 @@ export function useScriptPluginsController({
   onBusyChange?: (busy: boolean) => void
   resolveIcon?: (path: string) => string
   onOpenExternal?: PluginOpenExternal
+  onConfigureBun?: () => void
 }): ScriptPluginsController {
   React.useSyncExternalStore(subscribePluginStartup, getPluginStartup)
   const [install, setInstall] = React.useState<InstallDraft | null>(null)
@@ -443,6 +452,7 @@ export function useScriptPluginsController({
       operation={scriptOperationMatches(operation, pack) ? operation : undefined}
       icon={iconUrl(pack.icon)}
       viewMode={options.viewMode}
+      compactSource={options.compactSource}
       locked={locked}
       selection={options.selection}
       selecting={options.selecting}
@@ -465,6 +475,7 @@ export function useScriptPluginsController({
       operation={scriptOperationMatches(operation, item) ? operation : undefined}
       icon={iconUrl(item.icon)}
       viewMode={options.viewMode}
+      compactSource={options.compactSource}
       locked={locked}
       selection={options.selection}
       selecting={options.selecting}
@@ -514,9 +525,16 @@ export function useScriptPluginsController({
           <p className='m-0 text-xs leading-relaxed text-muted-foreground'>{t('也可输入 file: 加网关电脑上的插件目录或 tgz 文件绝对路径；本地插件会复制安装，不修改源目录。')}</p>
           <p className='m-0 text-xs leading-relaxed text-muted-foreground'>{t('npm 未发布的包会尝试 Magpie 社区分发源；不会绕过完整性校验或执行安装脚本。')}</p>
           {state ? <div className='space-y-2 text-xs leading-relaxed text-muted-foreground'>
-            <Badge variant='outline'>Bun {state.runtime.version} · {state.runtime.installed ? t('已下载') : t('按需下载')}</Badge>
-            <p className='m-0'>{t('运行时不内置于安装包，首次安装脚本插件时自动下载并校验。')}</p>
-            <p className='m-0'>{t('兼容 OpenCode v1 / Magpie 提供商插件及其运行依赖；不加载界面、独立工具或 Pi 扩展。')}</p>
+            <div className='flex flex-wrap items-center gap-2'>
+              <Badge variant='outline'>{formatBunRuntimeBadge(state.runtime, t)}</Badge>
+              {onConfigureBun ? (
+                <Button type='button' variant='link' size='xs' disabled={busy} onClick={() => { setInstall(null); onConfigureBun() }}>
+                  {t('配置 Bun')}
+                </Button>
+              ) : null}
+            </div>
+            <p className='m-0'>{t('默认由软件按需下载并校验 Bun 运行时，也可在「插件设置 → Bun 运行环境」中改用本机已安装的 Bun。')}</p>
+            <p className='m-0'>{t('兼容 OpenCode（v1 / v2）、Pi 扩展包与 Magpie 提供商插件及其运行依赖；不加载插件界面或独立工具。')}</p>
             <p className='m-0'>{t('支持自动授权、设备码、手动授权码和插件声明的凭据表单；本机读取作用于网关电脑。')}</p>
           </div> : null}
           {error ? <p role='alert' className='m-0 text-xs text-destructive'>{error}</p> : null}
